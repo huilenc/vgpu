@@ -8,6 +8,7 @@ import { expectIdent, findNext, findToken, matching, readAttrs, skipUntil } from
 import { numericAttr } from "./reflect-utils.ts";
 import { parseWorkgroupSize } from "./reflect-entry-points.ts";
 import { parseVarTemplate } from "./reflect-vars.ts";
+import { wgslError } from "./errors.ts";
 
 export function parseDeclarations(module: MangleModule): ParsedDecls {
   const structs: ParsedStruct[] = [];
@@ -97,10 +98,17 @@ export function parseAliasDecl(module: MangleModule, tokens: readonly Token[], i
 export function parseVarDecl(module: MangleModule, tokens: readonly Token[], index: number, attrs: readonly Attr[]): ParseVarResult {
   const { addressSpace, access, after } = parseVarTemplate(tokens, index + 1);
   const name = expectIdent(tokens[after]);
-  const colon = findNext(tokens, after + 1, ":");
-  const end = skipUntil(tokens, colon + 1, ";");
+  const end = skipUntil(tokens, after + 1, ";");
+  const nextToken = tokens[after + 1];
+  if (nextToken?.text === "=" && !isBindingVar(attrs)) {
+    return { item: undefined, next: end + 1 };
+  }
+  if (nextToken?.text !== ":") {
+    throw wgslError("VGPU-WGSL-REFLECT-PARSE", "Expected :", nextToken?.line, nextToken?.column);
+  }
+  const typeEnd = findVarTypeEnd(tokens, after + 2, end);
   return {
-    item: { path: module.path, name, mangledName: isBindingVar(attrs) ? name : mangledDeclName(module, name, "var"), attrs, addressSpace, access, type: parseType(tokens.slice(colon + 1, end)) },
+    item: { path: module.path, name, mangledName: isBindingVar(attrs) ? name : mangledDeclName(module, name, "var"), attrs, addressSpace, access, type: parseType(tokens.slice(after + 2, typeEnd)) },
     next: end + 1,
   };
 }
@@ -187,4 +195,19 @@ function mangledDeclName(module: MangleModule, name: string, kind: string): stri
 
 function isBindingVar(attrs: readonly Attr[]): boolean {
   return numericAttr(attrs, "group") !== undefined || numericAttr(attrs, "binding") !== undefined;
+}
+
+function findVarTypeEnd(tokens: readonly Token[], start: number, end: number): number {
+  let angle = 0;
+  let nested = 0;
+  for (let i = start; i < end; i++) {
+    const text = tokens[i]!.text;
+    if (text === "(" || text === "[") { nested++; continue; }
+    if (text === ")" || text === "]") { nested = Math.max(0, nested - 1); continue; }
+    if (nested > 0) continue;
+    if (text === "<") angle++;
+    else if (text === ">") angle = Math.max(0, angle - 1);
+    else if (angle === 0 && text === "=") return i;
+  }
+  return end;
 }

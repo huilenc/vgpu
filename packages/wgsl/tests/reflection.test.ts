@@ -1,5 +1,8 @@
 import { expect, test } from "vitest";
 import { reflectSource, resolveShader } from "@vgpu/wgsl/runtime";
+import { parseDeclarations } from "../src/runtime/reflect-declarations.ts";
+import { parseModule } from "../src/runtime/parser.ts";
+import { scan } from "../src/runtime/scanner.ts";
 
 test("reflection extracts bindings", async () => expect((await resolveShader({ entry: "/m.wgsl", modules: { "/m.wgsl": "@group(1) @binding(2) var<storage> data: array<u32>;" }, validate: false })).reflection.bindings[0]).toMatchObject({ group: 1, binding: 2, name: "data", kind: "buffer", addressSpace: "storage" }));
 test("reflection reports compute entry", async () => expect((await resolveShader({ entry: "/m.wgsl", modules: { "/m.wgsl": "@compute @workgroup_size(2,3,4) fn main(){}" }, validate: false })).reflection.entryPoints[0]).toMatchObject({ stage: "compute", name: "main", workgroupSize: [2, 3, 4] }));
@@ -168,4 +171,70 @@ test("reflectSource rejects import graphs and points callers to resolveShader", 
   } catch (error) {
     expect(error).toMatchObject({ code: "VGPU-WGSL-REFLECT-SOURCE-IMPORT" });
   }
+});
+
+test("reflection preserves struct and bindings after untyped module var", async () => {
+  const wgsl = `
+    var<private> counter /* inferred */ = 1u;
+    var<private> offset = vec2<f32>(1.0, 2.0);
+    struct Params { value: u32 }
+    @group(0) @binding(0) var<uniform> params /* typed */ : Params;
+    @group(0) @binding(1) var<storage, read_write> result: array<u32>;
+    @compute @workgroup_size(1) fn main() {
+      counter += 1u;
+      result[0] = params.value + counter + u32(offset.x);
+    }
+  `;
+  const reflected = reflectSource(wgsl);
+  expect(reflected.structs.map((s) => s.name)).toEqual(["Params"]);
+  expect(reflected.bindings.map((b) => [b.group, b.binding, b.name])).toEqual([
+    [0, 0, "params"],
+    [0, 1, "result"],
+  ]);
+  expect(reflected.bindings[0]?.layout).toMatchObject({ size: 4 });
+  expect(reflected.entryPoints[0]?.bindings).toEqual([
+    { group: 0, binding: 0 },
+    { group: 0, binding: 1 },
+  ]);
+
+  const resolved = await resolveShader({ entry: "/m.wgsl", modules: { "/m.wgsl": wgsl }, validate: false });
+  expect(resolved.reflection.bindings.map((b) => b.name)).toEqual(["params", "result"]);
+});
+
+test("reflection handles untyped module var after all bindings", () => {
+  const reflection = reflectSource(`
+    @group(0) @binding(0) var<storage, read_write> result: array<u32>;
+    var<private> counter = 1u;
+    @compute @workgroup_size(1) fn main() { counter += 1u; result[0] = counter; }
+  `);
+  expect(reflection.bindings.map((b) => b.name)).toEqual(["result"]);
+  expect(reflection.entryPoints[0]?.bindings).toEqual([{ group: 0, binding: 0 }]);
+});
+
+test("reflection rejects malformed var without swallowing subsequent bindings", () => {
+  expect(() => reflectSource(`
+    @group(0) @binding(0) var<uniform> broken = 1u;
+    @group(0) @binding(1) var<storage, read_write> ok: array<u32>;
+  `)).toThrow(expect.objectContaining({ code: "VGPU-WGSL-REFLECT-PARSE", message: "Expected :" }));
+
+  expect(() => reflectSource(`
+    var<private> broken;
+    @group(0) @binding(0) var<uniform> ok: vec4f;
+  `)).toThrow(expect.objectContaining({ code: "VGPU-WGSL-REFLECT-PARSE", message: "Expected :" }));
+});
+
+test("parseDeclarations strips initializer from typed module var without breaking generic comparisons", () => {
+  const source = `
+    var<private> counter: u32 = 1u;
+    var<private> arr: array<f32, select(2u, 4u, 1u < 2u && 1u == 1u)> = array<f32, 4u>();
+  `;
+  const tokens = scan(source, "/m.wgsl");
+  const decls = parseDeclarations({ path: "/m.wgsl", source, tokens, parsed: parseModule(tokens) });
+  expect(decls.vars).toHaveLength(2);
+  expect(decls.vars[0]?.type).toEqual({ kind: "scalar", name: "u32" });
+  expect(decls.vars[1]?.type).toMatchObject({
+    kind: "array",
+    element: { kind: "scalar", name: "f32" },
+    countExpression: "select(2u,4u,1u<2u&&1u==1u)",
+  });
 });
